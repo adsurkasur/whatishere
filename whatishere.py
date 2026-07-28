@@ -1,5 +1,66 @@
 import os
 import io
+import fnmatch
+import csv
+
+def get_smart_default_ignores(target_dir):
+    """Dynamically determine sensible default ignore patterns based on project files."""
+    base_ignores = [
+        ".git", ".svn", ".hg",
+        ".idea", ".vscode",
+        ".DS_Store", "Thumbs.db"
+    ]
+    
+    smart_ignores = list(base_ignores)
+    
+    def exists(name):
+        return os.path.exists(os.path.join(target_dir, name))
+    
+    # Python project detection
+    is_python = (
+        any(exists(f) for f in ["pyproject.toml", "requirements.txt", "setup.py", "Pipfile", "environment.yml", ".venv", "venv", "__pycache__"]) or
+        any(fname.endswith(".py") for fname in os.listdir(target_dir) if os.path.isfile(os.path.join(target_dir, fname)))
+    )
+    if is_python:
+        smart_ignores.extend(["__pycache__", ".venv*", "venv*", "env*", ".pytest_cache", ".mypy_cache", "*.pyc", "*.pyo", "*.egg-info", "dist", "build"])
+
+    # Node.js / Web project detection
+    is_node = (
+        any(exists(f) for f in ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "node_modules"])
+    )
+    if is_node:
+        smart_ignores.extend(["node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", "dist", "build"])
+
+    # Rust project detection
+    if exists("Cargo.toml"):
+        smart_ignores.append("target")
+
+    # Go project detection
+    if exists("go.mod"):
+        smart_ignores.extend(["vendor", "bin"])
+
+    # Java / Kotlin project detection
+    if any(exists(f) for f in ["pom.xml", "build.gradle", "build.gradle.kts", ".gradle"]):
+        smart_ignores.extend([".gradle", "target", "build"])
+
+    # PHP project detection
+    if exists("composer.json"):
+        smart_ignores.append("vendor")
+
+    # Deduplicate while preserving order
+    deduped = []
+    for item in smart_ignores:
+        if item not in deduped:
+            deduped.append(item)
+            
+    return deduped
+
+def is_ignored(name, ignore_patterns):
+    """Check if a file or directory name matches any of the ignore patterns (supports wildcards)."""
+    for pattern in ignore_patterns:
+        if fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(name.lower(), pattern.lower()):
+            return True
+    return False
 
 def print_guide():
     print("=" * 70)
@@ -9,12 +70,12 @@ def print_guide():
     print("showing subdirectories and file sizes.")
     print("\nHow to use:")
     print("1. Enter target directory: Folder you want to scan.")
-    print("2. Enter ignores: Items to skip (comma-separated).")
+    print("2. Enter ignores: Items to skip (comma-separated, supports wildcards like *.log, .venv*).")
     print("3. Enter output file: Where to save the result, or 'here' to print on screen.")
     print("\nIgnore Input Examples:")
-    print("  - default, \"secret.txt\", \"temp\"  <- Default list + custom items")
+    print("  - auto, \"*.log\", \"temp*\"        <- Automatically ignored + custom wildcards")
     print("  - none                           <- Don't ignore anything")
-    print("  - \"node_modules\", \"build\"        <- Only ignore these two folders")
+    print("  - \"node_modules*\", \"*.tmp\"       <- Only ignore these specific patterns")
     print("\nNote: You can run this file by double-clicking it on Windows!")
     print("=" * 70 + "\n")
 
@@ -31,33 +92,42 @@ def write_directory_tree():
         print(f"Error: '{target_dir}' is not a valid directory.")
         return
 
-    # Ignore list
-    default_ignores_str = ".git, __pycache__, .venv, node_modules, .idea, .vscode, whatishere.py, whatishere.txt"
-    default_ignore_list = [item.strip() for item in default_ignores_str.split(",") if item.strip()]
+    # Dynamic Smart Ignore List
+    smart_default_list = get_smart_default_ignores(target_dir)
+    default_ignores_str = ", ".join(smart_default_list)
     
-    ignore_input = input(f"Enter files/folders to ignore (comma-separated, type 'none' to ignore nothing) [default: {default_ignores_str}]: ").strip()
+    ignore_input = input(
+        f"Enter files/folders/wildcards to ignore (comma-separated, type 'none' to ignore nothing)\n"
+        f"[automatically ignored: {default_ignores_str}]: "
+    ).strip()
     
-    if not ignore_input:
-        ignore_input = default_ignores_str
-        
     # Parse ignores
     if ignore_input.lower() == 'none':
-        ignore_set = set()
+        ignore_patterns = []
+    elif not ignore_input:
+        ignore_patterns = list(smart_default_list)
     else:
-        import csv
         try:
             reader = csv.reader([ignore_input], skipinitialspace=True)
-            ignore_list = [item.strip() for item in next(reader) if item.strip()]
+            user_patterns = [item.strip() for item in next(reader) if item.strip()]
         except Exception:
-            # Fallback to simple split if csv parsing fails
-            ignore_list = [item.strip() for item in ignore_input.split(",") if item.strip()]
+            user_patterns = [item.strip() for item in ignore_input.split(",") if item.strip()]
             
-        # Check if 'default' is requested in the custom ignore list
-        if any(item.lower() == 'default' for item in ignore_list):
-            ignore_list = [item for item in ignore_list if item.lower() != 'default']
-            ignore_list.extend(default_ignore_list)
+        auto_keywords = {'default', 'auto', 'automatically ignored', 'automatically_ignored'}
+        has_auto = any(p.lower() in auto_keywords for p in user_patterns)
+        
+        user_patterns = [p for p in user_patterns if p.lower() not in auto_keywords]
+        
+        if has_auto:
+            combined = smart_default_list + user_patterns
+        else:
+            combined = user_patterns
             
-        ignore_set = set(ignore_list)
+        deduped = []
+        for item in combined:
+            if item not in deduped:
+                deduped.append(item)
+        ignore_patterns = deduped
 
     # Output file
     default_output = "whatishere.txt"
@@ -69,15 +139,18 @@ def write_directory_tree():
     if output_file.lower() != 'here' and not os.path.isabs(output_file):
         output_file = os.path.join(target_dir, output_file)
         
-    # Automatically ignore the script itself and the output file (if writing to file and NOT ignoring 'none')
+    # Automatically ignore script name and output file (if not 'none')
     if ignore_input.lower() != 'none':
         script_name = os.path.basename(__file__)
-        ignore_set.add(script_name)
+        if script_name not in ignore_patterns:
+            ignore_patterns.append(script_name)
         if output_file.lower() != 'here':
-            ignore_set.add(os.path.basename(output_file))
+            out_name = os.path.basename(output_file)
+            if out_name not in ignore_patterns:
+                ignore_patterns.append(out_name)
 
     print(f"\nScanning directory: {target_dir}...")
-    print(f"Ignoring: {', '.join(sorted(ignore_set))}")
+    print(f"Ignoring patterns: {', '.join(ignore_patterns) if ignore_patterns else 'none'}")
 
     if output_file.lower() != 'here':
         print(f"Writing structure to: {output_file}...")
@@ -85,12 +158,12 @@ def write_directory_tree():
     try:
         output_buffer = io.StringIO()
         output_buffer.write(f"Directory: {target_dir}\n")
-        output_buffer.write(f"Ignored: {', '.join(sorted(ignore_set))}\n")
+        output_buffer.write(f"Ignored patterns: {', '.join(ignore_patterns) if ignore_patterns else 'none'}\n")
         output_buffer.write("=" * 60 + "\n\n")
 
         for dirpath, dirnames, filenames in os.walk(target_dir):
             # Filter out ignored directories in-place to prevent os.walk from descending into them
-            dirnames[:] = [d for d in dirnames if d not in ignore_set]
+            dirnames[:] = [d for d in dirnames if not is_ignored(d, ignore_patterns)]
 
             # Calculate relative depth
             rel_path = os.path.relpath(dirpath, target_dir)
@@ -102,7 +175,7 @@ def write_directory_tree():
             output_buffer.write(f"{indent}[{folder_name}/]\n")
 
             # Filter and sort files
-            filenames = [file for file in filenames if file not in ignore_set]
+            filenames = [file for file in filenames if not is_ignored(file, ignore_patterns)]
             filenames.sort()
 
             # Files inside the folder
